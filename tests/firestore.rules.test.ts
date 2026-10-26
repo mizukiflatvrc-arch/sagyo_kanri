@@ -188,6 +188,17 @@ async function assertProtectedWritesFail(
 }
 
 describe("Firestore security rules", () => {
+  it("運営者のAI停止設定は一般ユーザーも未認証ユーザーも読み書きできない", async () => {
+    await testEnvironment.withSecurityRulesDisabled(async (context) => {
+      await setDoc(doc(context.firestore(), "config/reportSummary"), { enabled: true });
+    });
+    for (const context of [testEnvironment.authenticatedContext(OWNER_UID), testEnvironment.unauthenticatedContext()]) {
+      const ref = doc(context.firestore(), "config/reportSummary");
+      await assertFails(getDoc(ref));
+      await assertFails(setDoc(ref, { enabled: true }));
+      await assertFails(deleteDoc(ref));
+    }
+  });
   beforeAll(async () => {
     const emulatorAddress =
       process.env.FIRESTORE_EMULATOR_HOST ?? "127.0.0.1:8080";

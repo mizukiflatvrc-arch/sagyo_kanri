@@ -91,19 +91,55 @@ users/{uid}/sessions/{sessionId}/revisions/{revisionId}
 
 `/export`で対象日と日数を指定し、直前の同じ日数の期間と比較したPDFを生成します。数値の集計・比較はアプリ側で行い、LLMは文章の要約だけを担当します。
 
-LLM要約は初期値OFFです。有効にすると、対象・比較期間の作業内容、メモ、状態スコア、図書館名、集計値などをVertex AIへ送信します。要約APIは各期間最大30日で、入力と生成結果を検証します。要約に失敗した場合は、案内から要約なしのPDF生成へ進めます。
+AI要約は初期値OFFです。Googleログイン済みユーザーは、ONにして生成前の説明に同意した場合に利用できます。OFF時は要約APIを呼びません。通常PDF・Markdown・Firestoreへの記録保存はAIに依存せず、停止・障害時も利用できます。要約失敗時は「要約なしで続ける」から通常PDFへ進めます。利用者ごとの回数制限とモデル選択UIは設けていません。
 
-フロントエンドは`ReportSummarizer`を通して`VITE_REPORT_SUMMARIZER_ENDPOINT`へFirebase IDトークン付きでPOSTします。Hostingは`/api/report-summary`を東京リージョンの`reportSummary` Functionへ転送します。Vite開発サーバーにはこの転送設定がないため、要約APIを含む確認には後述のHosting Emulatorを使います。
+送信対象は対象・比較期間の日付、図書館名、滞在時間、作業内容、自由メモ、状態スコア、アプリで計算した集計値・比較値です。各期間最大30日、日別本文は各4000文字までです。本文中に書かれた個人情報も含まれます。認証UID・メールアドレス・IDトークンをモデルへの専用項目として渡しません。入力・生成JSON・作業日を共通のAPI境界で検証します。数値の正確さや医学的判断をAIに委ねる設計ではありませんが、文章の事実性を完全に保証するものでもありません。
 
-プロバイダーの選択・モデル設定はFunctions側で管理します。現在の実装はVertex AI Geminiのみで、追加時は`ReportSummaryProvider`とfactoryを拡張します。設定の既定値は[reportSummaryProviderConfiguration.ts](functions/src/reportSummaryProviderConfiguration.ts)にあります。
+フロントエンドの`ReportSummarizer`とサーバーの`ReportSummaryProvider`・factoryを維持し、`vertex-gemini`と`local-ollama`をサーバー設定で切り替えます。ブラウザから接続先・モデル・プロンプトは指定できません。自動的に別プロバイダーへ切り替える処理はありません。
 
-| Functions設定 | 既定値 |
+`VITE_REPORT_SUMMARIZER_ENDPOINT=/api/report-summary`へFirebase IDトークン付きで通信します。Hostingはこのパスを東京リージョンの`reportSummary` Functionへ転送します。AI ON時のみ、まずGETで利用状況と公開用の提供元・データ取扱い説明を取得します。このGETには記録を含めません。既存のPDF確認ダイアログの「データ送信に同意して生成」で、説明IDを付けてPOSTします。提供元・送信先・モデル・取扱い説明の変更でIDが変わり、古い同意は409で拒否します。説明文を改訂する場合は`report-summary-consent-v1`の版も更新してください。確認画面に表示した説明は保存しないため、毎回確認します。旧フロントエンドから同意IDなしのPOSTも拒否されます。
+
+### サーバー設定とプロジェクト
+
+設定サンプルは[functions/.env.example](functions/.env.example)です。`functions/.env.<Firebase project-id>`に設定し、プロバイダー設定の反映にはFunctionsの再デプロイ（Emulatorは再起動）が必要です。実際のデプロイ・権限変更は運営者が別途実施します。
+
+| Functions設定 | 既定値・用途 |
 | --- | --- |
-| `REPORT_SUMMARIZER_PROVIDER` | `vertex-gemini` |
-| `GEMINI_MODEL` | `gemini-3.5-flash` |
+| `REPORT_SUMMARIZER_PROVIDER` | `vertex-gemini` / `local-ollama` |
+| `VERTEX_PROJECT_ID` | 空ならFunctionsの実行プロジェクト |
+| `GEMINI_MODEL` | `gemini-3.5-flash`（既存値を維持。利用可能性は実環境で確認） |
 | `VERTEX_LOCATION` | `global` |
+| `OLLAMA_BASE_URL` | 空。OllamaのベースURL（`/api/chat`を含めない） |
+| `OLLAMA_MODEL` | 空。サーバーに導入したモデル名 |
+| `OLLAMA_DATA_HANDLING` | 空。Ollama選択時は実際の保存・ログ・保持期間の説明が必須 |
+| `OLLAMA_AUTH_TOKEN` | 任意。認証付きリバースプロキシ向けBearerトークン、サーバー環境のみ |
 
-上書きは`functions/.env.<project-id>`に記載し、Functionsを再デプロイします。実行にはBlazeプラン、Vertex AI APIの有効化、Functions実行サービスアカウントへのVertex AI User（`roles/aiplatform.user`）付与が必要です。認証にはADCを使います。Functionの東京配置はVertex AIの処理場所を東京に限定するものではありません。
+リポジトリの`.firebaserc`とローカルの`VITE_FIREBASE_PROJECT_ID`はともに`hibi-f9b32`です。従来はVertexにもFunctions実行プロジェクトIDを渡しており、別のVertexプロジェクトの指定はありませんでした。`VERTEX_PROJECT_ID`を明示すればGoogle Cloud無料トライアル側の別プロジェクトへ推論だけを向けられます。Firebase Adminの初期化と`getAuth(app).verifyIdToken`はFirebase側のままで、`GCLOUD_PROJECT`・`GOOGLE_CLOUD_PROJECT`やクライアントのFirebase設定を書き換えないでください。停止設定の参照先もFirebase側のFirestoreです。実際のクラウドの構成・課金状態は未確認です。
+
+VertexにはADCを使用します。人間が確認する項目は、Firebase Functionsを利用できる課金構成（通常Blaze）、Vertex側の課金アカウントの有効性・トライアル適格性・残高・期限、Vertex AI API、モデル・リージョン・クォータです。Functionsの実際の実行サービスアカウントに対し、Vertex側プロジェクトのVertex AI User（`roles/aiplatform.user`、必要に応じてより限定した権限）を確認してください。別プロジェクトでも権限はVertex側に必要です。ローカルADCのquota projectではService Usage Consumer（`roles/serviceusage.serviceUsageConsumer`）の要否も確認します。Functions実行アカウントにはFirebase側Firestoreの設定文書を読むIAM権限も必要です。管理者権限や鍵の配布で代用しないでください。[Vertex IAMの公式説明](https://cloud.google.com/vertex-ai/docs/general/access-control)を参照してください。
+
+Google Cloud無料トライアルは、90日またはクレジット消費で終了する暫定基盤です。既利用アカウントなどでは対象外となり、対象サービスにも制約があります。Firebaseと別プロジェクトにしてもFunctions等の費用まで無料になるとは限りません。実際の[無料トライアル条件](https://cloud.google.com/free/docs/free-cloud-features)と課金画面を人間が確認してください。本改修では課金変更・リソース作成・IAM変更を行っていません。トライアル終了時は下記の停止スイッチをOFFにします。Firebase側の記録基盤自体が稼働している限り、通常の記録・PDF生成はAIの利用期限に依存しません。
+
+Google Cloudの規約上、事前の許可・指示なしに学習・調整に利用しないことと、保持が一切ないことは異なります。不正利用監視などの保持があり得ます。[データガバナンスの公式説明](https://cloud.google.com/vertex-ai/generative-ai/docs/vertex-ai-zero-data-retention)と実アカウントに適用される契約を確認してください。本実装は検索・Maps等のgroundingやアプリ側でのプロンプト保存を追加していません。Functionの東京配置はVertexの処理場所を東京に限定しません。提供元や保持方針を変更するときはサーバーの説明と[プライバシーページ](public/privacy.html)も更新します。
+
+### AI要約だけの停止・再開（再デプロイ不要）
+
+Firebase側Firestoreの`config/reportSummary`文書にあるBooleanの`enabled`が`true`の場合のみAIを呼びます。文書なし・フィールドなし・型違い・読取失敗では停止します。初回は停止状態なので、人間が設定内容を確認してからFirestoreコンソールで文書を用意してください。一般利用者は既存Rulesの末尾の拒否ルールでこの文書を読み書きできず、管理画面は追加していません。
+
+- 停止：Firestoreコンソールで`enabled`をBoolean `false`にする。
+- 再開：同じ文書の`enabled`をBoolean `true`にする。
+- 毎リクエストでサーバーが再読取し、キャッシュしません。確認画面を開いた後に停止してもPOSTを503で拒否し、LLMを呼びません。判定済み・送信済みのリクエストは取り消せません。
+- UIは停止時にAIをOFFにして通常PDFの確認へ進みます。POST時の停止・障害も要約なしPDFへの案内を表示します。
+
+これは公開規模を限定した停止機能で、予算の厳密な上限ではありません。認証済み利用者の連続利用を制限しないため、費用・クォータ・濫用の監視と停止判断は運営者に残ります。Googleログインは大学所属の保証でもありません。App Check、所属・招待制限、利用規約・問い合わせ先は未実装です。QR案内だけでアクセスを限定できるとは扱わないでください。
+
+### Ollamaへ切り替えるとき
+
+`REPORT_SUMMARIZER_PROVIDER=local-ollama`、`OLLAMA_BASE_URL`、`OLLAMA_MODEL`、`OLLAMA_DATA_HANDLING`をサーバーで設定します。必要なら`OLLAMA_AUTH_TOKEN`を保護されたサーバー環境から渡します。実値はGitや`VITE_*`へ入れません。通常のFunctions `.env`は秘密管理基盤ではないため、認証情報の保管・注入方法は公開前に運営者が決定してください（Secret Managerを利用する場合はFunctionsへのシークレットのバインド設定が別途必要です）。
+
+Ollamaアダプターは[公式Chat API](https://docs.ollama.com/api/chat)の`POST /api/chat`を使い、`stream: false`と共通JSON schemaを送ります。25秒のタイムアウト、HTTPS（ローカル実行のloopbackのみHTTP許可）、リダイレクト拒否を設けています。不正な出力はVertexと共通の検証で拒否します。停止・接続失敗・タイムアウト時にVertexへフォールバックしません。
+
+Cloud Functionsの`127.0.0.1`は自宅サーバーではありません。自宅側への到達経路、TLS・アクセス制御、必要な認証付きプロキシ、モデルの配置・ライセンス、日本語と構造化出力の品質、25秒内に完了する性能、プロキシを含む本文ログ・保持方針は別途整備が必要です。本改修はモック通信までで、実Ollamaサーバーへの通信成功を確認していません。切替時は一度AIを停止し、説明・プライバシーを更新してFunctionsを反映し、架空データで確認した後に再開してください。
 
 ## ローカルEmulator
 
@@ -115,7 +151,7 @@ firebase emulators:start --only auth,firestore --project demo-hibi
 
 この場合、`VITE_FIREBASE_PROJECT_ID`も`demo-hibi`に合わせます。接続先はAuthが`127.0.0.1:9099`、Firestoreが`127.0.0.1:8080`です。
 
-要約も確認する場合は、Vertex AIを利用できる実プロジェクトIDを`VITE_FIREBASE_PROJECT_ID`と以下のコマンドに指定し、`VITE_REPORT_SUMMARIZER_ENDPOINT=/api/report-summary`を設定します。開発者アカウントにはVertex AI Userと、quota projectでのService Usage Consumer権限が必要です。
+要約も確認する場合は、以下の`<project-id>`と`VITE_FIREBASE_PROJECT_ID`をFirebase側プロジェクトに揃え、`VITE_REPORT_SUMMARIZER_ENDPOINT=/api/report-summary`を設定します。別のVertexプロジェクトを使う場合はサーバーの`VERTEX_PROJECT_ID`だけに指定してください。開発者アカウントにはVertex AI Userと、quota projectでのService Usage Consumer権限が必要です。
 
 ```bash
 gcloud auth application-default login
@@ -125,7 +161,9 @@ npm run build
 firebase emulators:start --only auth,firestore,functions,hosting --project <project-id>
 ```
 
-`http://127.0.0.1:5000`で確認します。認証・記録保存はローカルですが、Vertex AIへの送信と課金は実際に発生します。
+`http://127.0.0.1:5000`で確認します。停止スイッチはFirestore Emulator側の`config/reportSummary`で設定します。Auth Emulator用の環境設定は本番に持ち込まないでください。認証・記録保存はローカルですが、AIを有効化するとVertex AIへの送信と課金は実際に発生します。実ユーザーの記録は使わず、架空データだけで確認してください。ローカルOllamaの確認ではADCの代わりに上記Ollama設定を使います。
+
+確認手順は、(1) AI OFFで通常PDFと記録保存、(2) スイッチなし／falseでAIが呼ばれず通常PDF、(3) trueで提供元と送信内容が確認画面に表示され、キャンセルでは本文送信なし、(4) 同意後の架空データ要約、(5) 確認画面を開いた後にfalseへ変更して停止案内、(6) Ollama接続失敗から通常PDFへ進みGoogleへの通信なし、です。自動テストでは認証失敗、不正入力・出力、同意IDの不一致、停止文書へのクライアントアクセス拒否も検証します。
 
 ## 検証コマンド
 

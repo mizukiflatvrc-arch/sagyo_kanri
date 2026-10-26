@@ -40,6 +40,8 @@ import { ExportPage } from "./ExportPage";
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean })
   .IS_REACT_ACT_ENVIRONMENT = true;
 
+const SERVICE_INFO = { enabled: true, disclosure: { id: "consent-v1", providerName: "Test AI provider", dataHandling: "Test retention policy" } };
+
 const RECORD: ReportSessionRecord = {
   libraryId: "central",
   enteredAt: new Date("2026-09-06T01:15:00.000Z"),
@@ -133,7 +135,7 @@ describe("ExportPage", () => {
       .toBe("landscape");
     expect(container.querySelector<HTMLInputElement>("#report-llm-summary")?.checked)
       .toBe(false);
-    expect(container.textContent).toContain("作業内容、メモ、状態データがGoogle Cloud Vertex AIへ送信されます");
+    expect(container.textContent).toContain("OFFの場合、要約用データを外部AIへ送信しません");
     expect(container.querySelector<HTMLInputElement>("#report-library-comparison")?.checked)
       .toBe(false);
     expect(container.querySelector<HTMLInputElement>("#report-pdf-preview")?.checked)
@@ -183,21 +185,13 @@ describe("ExportPage", () => {
     expect(mocks.createReportPdfBlob).toHaveBeenCalledOnce();
   });
 
-  it("LLM未設定時はダイアログ通知後、要約なしで生成を続ける", async () => {
+  it("LLM未設定時はOFFにして、通常PDFの確認へ進める", async () => {
     enableLlm(container);
     await click(container, "PDF生成へ");
+    expect(container.textContent).toContain("要約サービスが設定されていません。");
+    expect(container.textContent).toContain("AI要約をOFFにしました");
     await click(container, "この内容で生成");
-
-    expect(container.textContent).toContain("LLM要約の生成に失敗しました");
-    expect(mocks.createReportPdfBlob).not.toHaveBeenCalled();
-
-    await click(container, "要約なしで続ける");
-
-    expect(mocks.createReportPdfBlob).toHaveBeenCalledOnce();
-    expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({
-      summary: null,
-    });
-    expect(mocks.downloadPdfBlob).toHaveBeenCalledOnce();
+    expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({ summary: null });
   });
 
   it("認証付きHTTP要約の結果を既存PDFへ渡す", async () => {
@@ -206,14 +200,23 @@ describe("ExportPage", () => {
       daily: [{ date: "2026-09-06", workSummary: "実装を進めた。", noteSummary: "安定していた。" }],
       workSummary: "レポート実装", noteSummary: "状態の記録", overview: "期間の振り返り",
     };
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(summary)));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(SERVICE_INFO)))
+      .mockResolvedValueOnce(new Response(JSON.stringify(summary)));
     vi.stubGlobal("fetch", fetchMock);
     enableLlm(container);
     await click(container, "PDF生成へ");
-    await click(container, "この内容で生成");
-    expect(mocks.getIdToken).toHaveBeenCalledOnce();
+    expect(container.textContent).toContain("Test AI provider");
+    expect(container.textContent).toContain("Test retention policy");
+    expect(container.textContent).toContain("自由メモ");
+    expect(mocks.getSessionsForReport).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: "GET" });
+    expect(fetchMock.mock.calls[0]?.[1]).not.toHaveProperty("body");
+    await click(container, "データ送信に同意して生成");
+    expect(mocks.getIdToken).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenCalledWith("/api/report-summary", expect.objectContaining({
-      headers: { "Content-Type": "application/json", Authorization: "Bearer token" },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer token", "X-Report-Summary-Consent": "consent-v1" },
     }));
     expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({ summary });
     expect(mocks.downloadPdfBlob).toHaveBeenCalledOnce();
@@ -221,11 +224,13 @@ describe("ExportPage", () => {
 
   it("要約API失敗後も要約なしでPDF生成を続行できる", async () => {
     vi.stubEnv("VITE_REPORT_SUMMARIZER_ENDPOINT", "/api/report-summary");
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 502 })));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(SERVICE_INFO)))
+      .mockResolvedValueOnce(new Response("{}", { status: 502 })));
     enableLlm(container);
     await click(container, "PDF生成へ");
-    await click(container, "この内容で生成");
+    await click(container, "データ送信に同意して生成");
     expect(container.textContent).toContain("LLM要約の生成に失敗しました");
+    expect(container.textContent).toContain("502");
     expect(mocks.createReportPdfBlob).not.toHaveBeenCalled();
     await click(container, "要約なしで続ける");
     expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({ summary: null });
@@ -244,6 +249,52 @@ describe("ExportPage", () => {
 
     await click(container, "PDFを保存");
     expect(mocks.downloadPdfBlob).toHaveBeenCalledOnce();
+  });
+  it("停止中はAIをOFFにして、LLMへのPOSTなしで通常PDFを生成する", async () => {
+    vi.stubEnv("VITE_REPORT_SUMMARIZER_ENDPOINT", "/api/report-summary");
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ...SERVICE_INFO, enabled: false })));
+    vi.stubGlobal("fetch", fetchMock);
+    enableLlm(container);
+    await click(container, "PDF生成へ");
+    expect(container.textContent).toContain("AI要約は現在停止中");
+    expect(container.querySelector<HTMLInputElement>("#report-llm-summary")?.checked).toBe(false);
+    await click(container, "この内容で生成");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({ summary: null });
+  });
+  it("AIの説明を確認してキャンセルした場合は記録も取得せずPOSTしない", async () => {
+    vi.stubEnv("VITE_REPORT_SUMMARIZER_ENDPOINT", "/api/report-summary");
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(SERVICE_INFO)));
+    vi.stubGlobal("fetch", fetchMock);
+    enableLlm(container);
+    await click(container, "PDF生成へ");
+    await click(container, "キャンセル");
+    expect(mocks.getSessionsForReport).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(mocks.createReportPdfBlob).not.toHaveBeenCalled();
+  });
+  it.each([503, 409])("同意後の停止・送信先変更（%s）でも通常PDFへ進める", async (status) => {
+    vi.stubEnv("VITE_REPORT_SUMMARIZER_ENDPOINT", "/api/report-summary");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(SERVICE_INFO)))
+      .mockResolvedValueOnce(new Response("{}", { status })));
+    enableLlm(container);
+    await click(container, "PDF生成へ");
+    await click(container, "データ送信に同意して生成");
+    expect(container.textContent).toContain(status === 503 ? "現在停止中" : "データ取扱いが変更");
+    await click(container, "要約なしで続ける");
+    expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({ summary: null });
+  });
+  it("説明の取得に失敗した場合も、本文を送らず通常PDFへ進める", async () => {
+    vi.stubEnv("VITE_REPORT_SUMMARIZER_ENDPOINT", "/api/report-summary");
+    const fetchMock = vi.fn().mockRejectedValue(new Error("private transport error"));
+    vi.stubGlobal("fetch", fetchMock);
+    enableLlm(container);
+    await click(container, "PDF生成へ");
+    expect(container.textContent).toContain("送信先と利用状況を確認できません");
+    expect(container.textContent).not.toContain("private transport error");
+    await click(container, "この内容で生成");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({ summary: null });
   });
 
   it("生成後も既存Markdownをコピーできる", async () => {

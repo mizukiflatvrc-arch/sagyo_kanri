@@ -7,6 +7,7 @@ import type {
   ReportSummary,
   ReportSummaryInput,
   ReportSummaryPeriodInput,
+  ReportSummaryDisclosure,
 } from "../../src/report/types";
 
 type Check = (value: unknown) => boolean;
@@ -18,11 +19,14 @@ const MAX_LIBRARIES = 100;
 const MAX_DAY_LIBRARIES = 20;
 const object = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-const string: Check = (value) => typeof value === "string";
+const string: Check = (value) => typeof value === "string" && value.length <= MAX_TEXT_LENGTH;
 const boundedString = (maxLength: number): Check =>
   (value) => typeof value === "string" && value.length <= maxLength;
 const number: Check = (value) => typeof value === "number" && Number.isFinite(value);
 const nullableNumber: Check = (value) => value === null || number(value);
+const nonnegativeNumber: Check = (value) => number(value) && (value as number) >= 0;
+const nullableNonnegativeNumber: Check = (value) => value === null || nonnegativeNumber(value);
+const score: Check = (value) => value === null || (number(value) && (value as number) >= 0 && (value as number) <= 10);
 const array = (check: Check, maxLength: number): Check =>
   (value) => Array.isArray(value) && value.length <= maxLength && value.every(check);
 
@@ -40,16 +44,16 @@ const date: Check = (value) => {
   return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 };
 const scores = {
-  concentrationScore: nullableNumber,
-  anxietyScore: nullableNumber,
-  fatigueScore: nullableNumber,
-  selfCriticismScore: nullableNumber,
+  concentrationScore: score,
+  anxietyScore: score,
+  fatigueScore: score,
+  selfCriticismScore: score,
 };
 const metrics = {
   hasSessions: (value: unknown) => typeof value === "boolean",
-  workDays: number,
-  totalStayMinutes: number,
-  averageStayMinutes: nullableNumber,
+  workDays: (value: unknown) => nonnegativeNumber(value) && Number.isInteger(value) && (value as number) <= MAX_REPORT_DAYS,
+  totalStayMinutes: nonnegativeNumber,
+  averageStayMinutes: nullableNonnegativeNumber,
   ...scores,
 } satisfies Record<keyof PeriodMetrics, Check>;
 const periodShape = shape({
@@ -62,7 +66,7 @@ const periodShape = shape({
   days: array(shape({
     date,
     libraries: array(boundedString(MAX_LIBRARY_NAME_LENGTH), MAX_DAY_LIBRARIES),
-    stayMinutes: nullableNumber,
+    stayMinutes: nullableNonnegativeNumber,
     ...scores,
     workText: boundedString(MAX_TEXT_LENGTH),
     noteText: boundedString(MAX_TEXT_LENGTH),
@@ -72,6 +76,7 @@ const period: Check = (value) => {
   if (!periodShape(value)) return false;
   const { period: range, days } = value as ReportSummaryPeriodInput;
   return range.startDate <= range.endDate &&
+    (Date.parse(range.endDate) - Date.parse(range.startDate)) / 86_400_000 + 1 === range.days &&
     range.days === days.length &&
     new Set(days.map((day) => day.date)).size === days.length &&
     days.every((day) => day.date >= range.startDate && day.date <= range.endDate);
@@ -133,14 +138,16 @@ export function parseModelSummary(text: string | undefined, input: ReportSummary
 interface Dependencies {
   verifyIdToken(token: string): Promise<unknown>;
   getProvider(): ReportSummaryProvider;
+  isEnabled(): Promise<boolean>;
+  getDisclosure(): ReportSummaryDisclosure;
   logError(message: string): void;
 }
 
 export function createReportSummaryHandler(dependencies: Dependencies) {
   return async (request: Pick<Request, "method" | "headers" | "body">, response: Pick<Response, "set" | "status" | "json">): Promise<void> => {
     response.set("Cache-Control", "no-store");
-    if (request.method !== "POST") {
-      response.set("Allow", "POST");
+    if (request.method !== "POST" && request.method !== "GET") {
+      response.set("Allow", "GET, POST");
       response.status(405).json({ error: "Method not allowed" });
       return;
     }
@@ -159,6 +166,26 @@ export function createReportSummaryHandler(dependencies: Dependencies) {
       } else {
         response.status(401).json({ error: "Missing or invalid authentication" });
       }
+      return;
+    }
+    // GET exposes only availability and consent text; no records are sent.
+    try {
+      const enabled = await dependencies.isEnabled();
+      if (request.method === "GET") {
+        response.status(200).json({ enabled, disclosure: dependencies.getDisclosure() });
+        return;
+      }
+      if (!enabled) {
+        response.status(503).json({ code: "SUMMARY_DISABLED", error: "AI summary is temporarily disabled" });
+        return;
+      }
+      if (request.headers["x-report-summary-consent"] !== dependencies.getDisclosure().id) {
+        response.status(409).json({ code: "SUMMARY_CONSENT_REQUIRED", error: "Confirm current AI data handling before sending records" });
+        return;
+      }
+    } catch {
+      dependencies.logError("Report summary availability or disclosure configuration failed");
+      response.status(503).json({ code: "SUMMARY_DISABLED", error: "AI summary is unavailable" });
       return;
     }
     let input: ReportSummaryInput;

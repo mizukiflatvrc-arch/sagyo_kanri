@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createReportSummaryInput } from "../../src/report/summarizer";
 import { calculateReportPeriods, createReportData } from "../../src/utils/report";
 import { ServerConfigurationError } from "../src/reportSummaryProvider";
-import { createConfiguredReportSummaryProvider } from "../src/reportSummaryProviderConfiguration";
+import { configuredReportSummaryDisclosure, createConfiguredReportSummaryProvider } from "../src/reportSummaryProviderConfiguration";
+import { LocalOllamaProvider } from "../src/localOllamaProvider";
 import { VertexGeminiProvider } from "../src/vertexGeminiProvider";
 
 const mocks = vi.hoisted(() => ({
@@ -53,11 +54,12 @@ describe("server-side report summary provider configuration", () => {
       REPORT_SUMMARIZER_PROVIDER: "vertex-gemini",
       GEMINI_MODEL: "gemini-3.5-flash",
       VERTEX_LOCATION: "global",
+      VERTEX_PROJECT_ID: "", OLLAMA_BASE_URL: "", OLLAMA_MODEL: "", OLLAMA_DATA_HANDLING: "",
     });
     const provider = createConfiguredReportSummaryProvider("runtime-project");
     expect(provider).toBeInstanceOf(VertexGeminiProvider);
     expect(mocks.readValue.mock.calls).toEqual([
-      ["REPORT_SUMMARIZER_PROVIDER"], ["GEMINI_MODEL"], ["VERTEX_LOCATION"],
+      ["REPORT_SUMMARIZER_PROVIDER"], ["VERTEX_PROJECT_ID"], ["GEMINI_MODEL"], ["VERTEX_LOCATION"],
     ]);
     expect(await provider.generate(input)).toBe("generated JSON");
     expect(mocks.constructor).toHaveBeenCalledWith({
@@ -86,5 +88,36 @@ describe("server-side report summary provider configuration", () => {
     expect(() => createConfiguredReportSummaryProvider("runtime-project")).toThrow(ServerConfigurationError);
     expect(mocks.readValue.mock.calls).toEqual([["REPORT_SUMMARIZER_PROVIDER"]]);
     expect(mocks.constructor).not.toHaveBeenCalled();
+  });
+  it("uses VERTEX_PROJECT_ID only for the provider without mutating Firebase runtime config", async () => {
+    const originalRuntimeProject = process.env.GCLOUD_PROJECT;
+    mocks.values.VERTEX_PROJECT_ID = "separate-vertex-project";
+    await createConfiguredReportSummaryProvider("firebase-auth-project").generate(input);
+    expect(mocks.constructor).toHaveBeenCalledWith(expect.objectContaining({ project: "separate-vertex-project" }));
+    expect(process.env.GCLOUD_PROJECT).toBe(originalRuntimeProject);
+  });
+  it("selects local-ollama without reading Vertex configuration or constructing a Google client", () => {
+    mocks.values = { REPORT_SUMMARIZER_PROVIDER: "local-ollama", OLLAMA_BASE_URL: "http://127.0.0.1:11434", OLLAMA_MODEL: "local-test" };
+    expect(createConfiguredReportSummaryProvider("firebase-project")).toBeInstanceOf(LocalOllamaProvider);
+    expect(mocks.readValue.mock.calls).toEqual([["REPORT_SUMMARIZER_PROVIDER"], ["OLLAMA_BASE_URL"], ["OLLAMA_MODEL"]]);
+    expect(mocks.constructor).not.toHaveBeenCalled();
+  });
+  it("discloses the selected provider and invalidates consent on destination or policy changes", () => {
+    const vertexDisclosure = configuredReportSummaryDisclosure();
+    expect(vertexDisclosure.providerName).toContain("Google Cloud Vertex AI");
+    expect(vertexDisclosure.dataHandling).toContain("保持される場合");
+    mocks.values.REPORT_SUMMARIZER_PROVIDER = "local-ollama";
+    expect(() => configuredReportSummaryDisclosure()).toThrow(ServerConfigurationError);
+    mocks.values.OLLAMA_DATA_HANDLING = "運営者の保持方針";
+    mocks.values.OLLAMA_BASE_URL = "https://private-host.test";
+    const local = configuredReportSummaryDisclosure();
+    expect(local.id).not.toBe(vertexDisclosure.id);
+    expect(local.providerName).toContain("hibi運営者");
+    expect(JSON.stringify(local)).not.toContain("private-host");
+    mocks.values.OLLAMA_DATA_HANDLING = "変更された方針";
+    expect(configuredReportSummaryDisclosure().id).not.toBe(local.id);
+    mocks.values.OLLAMA_DATA_HANDLING = local.dataHandling;
+    mocks.values.OLLAMA_BASE_URL = "https://another-private-host.test";
+    expect(configuredReportSummaryDisclosure().id).not.toBe(local.id);
   });
 });

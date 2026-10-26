@@ -128,3 +128,15 @@ export interface ReportPdfOptions {
   generatedAt: Date;
   summary: ReportSummary | null;
 }
+
+/** Public disclosure only. Never include server URLs, model settings or secrets. */
+export interface ReportSummaryDisclosure {
+  id: string;
+  providerName: string;
+  dataHandling: string;
+}
+
+export interface ReportSummaryServiceInfo {
+  enabled: boolean;
+  disclosure: ReportSummaryDisclosure;
+}

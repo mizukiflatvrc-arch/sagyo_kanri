@@ -40,24 +40,60 @@ describe("reportSummary HTTP handler", () => {
   const fakeProvider: ReportSummaryProvider = { generate };
   const getProvider = vi.fn<() => ReportSummaryProvider>();
   const logError = vi.fn();
-  const handler = createReportSummaryHandler({ verifyIdToken, getProvider, logError });
+  const isEnabled = vi.fn();
+  const getDisclosure = vi.fn();
+  const handler = createReportSummaryHandler({ verifyIdToken, getProvider, logError, isEnabled, getDisclosure });
   beforeEach(() => {
     vi.resetAllMocks();
+    isEnabled.mockResolvedValue(true);
+    getDisclosure.mockReturnValue({ id: "consent-v1", providerName: "Test AI", dataHandling: "Test policy" });
     verifyIdToken.mockResolvedValue({ uid: "private-uid", email: "private@example.test" });
     getProvider.mockReturnValue(fakeProvider);
     generate.mockResolvedValue(JSON.stringify(summary));
   });
   async function call(body: unknown = { input: inputFixture() }, authorization: string | undefined = "Bearer valid-token", method = "POST") {
     const response = { set: vi.fn().mockReturnThis(), status: vi.fn().mockReturnThis(), json: vi.fn().mockReturnThis() };
-    await handler({ method, headers: authorization === undefined ? {} : { authorization }, body }, response);
+    await handler({ method, headers: authorization === undefined ? {} : { authorization, "x-report-summary-consent": "consent-v1" }, body }, response);
     return response;
   }
 
-  it.each(["GET", "PUT", "DELETE", "OPTIONS"])("%s → 405", async (method) => {
+  it.each(["PUT", "DELETE", "OPTIONS"])("%s → 405", async (method) => {
     const response = await call(undefined, undefined, method);
     expect(response.status).toHaveBeenCalledWith(405);
-    expect(response.set).toHaveBeenCalledWith("Allow", "POST");
+    expect(response.set).toHaveBeenCalledWith("Allow", "GET, POST");
     expect(verifyIdToken).not.toHaveBeenCalled();
+    expect(getProvider).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+  });
+  it("authenticated GET returns disclosure without reading records or calling the LLM", async () => {
+    const response = await call(undefined, "Bearer valid-token", "GET");
+    expect(response.json).toHaveBeenCalledWith({ enabled: true, disclosure: getDisclosure() });
+    expect(getProvider).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+  });
+  it("authenticates GET before disclosing state", async () => {
+    verifyIdToken.mockRejectedValue(new Error("invalid"));
+    expect((await call(undefined, "Bearer invalid", "GET")).status).toHaveBeenCalledWith(401);
+    expect(isEnabled).not.toHaveBeenCalled();
+  });
+  it("disabled switch blocks POST before constructing any provider", async () => {
+    isEnabled.mockResolvedValue(false);
+    const response = await call();
+    expect(response.status).toHaveBeenCalledWith(503);
+    expect(response.json).toHaveBeenCalledWith(expect.objectContaining({ code: "SUMMARY_DISABLED" }));
+    expect(getProvider).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+  });
+  it("failed availability check never sends data or logs details", async () => {
+    isEnabled.mockRejectedValue(new Error("private record"));
+    expect((await call()).status).toHaveBeenCalledWith(503);
+    expect(getProvider).not.toHaveBeenCalled();
+    expect(JSON.stringify(logError.mock.calls)).not.toContain("private record");
+  });
+  it.each([undefined, "previous-provider-consent"])("missing/stale consent %s blocks sending", async (consent) => {
+    const response = { set: vi.fn().mockReturnThis(), status: vi.fn().mockReturnThis(), json: vi.fn() };
+    await handler({ method: "POST", headers: { authorization: "Bearer valid-token", ...(consent ? { "x-report-summary-consent": consent } : {}) }, body: { input: inputFixture() } }, response);
+    expect(response.status).toHaveBeenCalledWith(409);
     expect(getProvider).not.toHaveBeenCalled();
     expect(generate).not.toHaveBeenCalled();
   });
@@ -132,7 +168,7 @@ describe("reportSummary HTTP handler", () => {
   });
   it("unknown provider from factory → 500 without leaking configuration values", async () => {
     const vertexGemini = vi.fn(() => ({ project: "unused", location: "unused", model: "unused" }));
-    getProvider.mockImplementation(() => createReportSummaryProvider("sensitive-unknown-provider", { vertexGemini }));
+    getProvider.mockImplementation(() => createReportSummaryProvider("sensitive-unknown-provider", { vertexGemini, localOllama: () => ({ baseUrl: "http://127.0.0.1:11434", model: "test" }) }));
     const response = await call();
     expect(response.status).toHaveBeenCalledWith(500);
     expect(response.json).toHaveBeenCalledWith({ error: "Server configuration error" });
@@ -153,6 +189,28 @@ describe("reportSummary HTTP handler", () => {
     generate.mockResolvedValue(JSON.stringify({ ...summary, daily: [] }));
     expect((await call({ input })).status).toHaveBeenCalledWith(200);
   });
+  it("local Ollama output goes through the same HTTP validation without calling Vertex", async () => {
+    const localOllama = vi.fn(() => ({ baseUrl: "http://127.0.0.1:11434", model: "local-test" }));
+    const vertexGemini = vi.fn(() => ({ project: "unused", location: "unused", model: "unused" }));
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ done: true, message: { content: JSON.stringify(summary) } })));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      getProvider.mockImplementation(() => createReportSummaryProvider("local-ollama", { vertexGemini, localOllama }));
+      expect((await call()).json).toHaveBeenCalledWith(summary);
+      fetchMock.mockResolvedValue(new Response(JSON.stringify({ done: true, message: { content: '{"overview":"private invalid output"}' } })));
+      expect((await call()).status).toHaveBeenCalledWith(502);
+      fetchMock.mockRejectedValue(new Error("private Ollama failure"));
+      expect((await call()).status).toHaveBeenCalledWith(502);
+      expect(vertexGemini).not.toHaveBeenCalled();
+      expect(JSON.stringify(logError.mock.calls)).not.toContain("private");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it("rejects oversized model text", async () => {
+    generate.mockResolvedValue(JSON.stringify({ ...summary, overview: "a".repeat(4001) }));
+    expect((await call()).status).toHaveBeenCalledWith(502);
+  });
 
   async function expectBadRequest(input: ReportSummaryInput) {
     getProvider.mockClear();
@@ -162,6 +220,14 @@ describe("reportSummary HTTP handler", () => {
     expect(getProvider).not.toHaveBeenCalled();
     expect(generate).not.toHaveBeenCalled();
   }
+  it.each([-1, 11])("rejects out-of-range state score %s", async (score) => {
+    await expectBadRequest(withDayChange("target", (day) => ({ ...day, concentrationScore: score })));
+  });
+  it("rejects negative stay time and a mismatched calendar span", async () => {
+    await expectBadRequest(withDayChange("target", (day) => ({ ...day, stayMinutes: -1 })));
+    const input = inputFixture();
+    await expectBadRequest({ ...input, target: { ...input.target, period: { ...input.target.period, startDate: "2026-08-01" } } });
+  });
 
   it("accepts 30-day target and comparison periods", async () => {
     generate.mockResolvedValue(JSON.stringify({ ...summary, daily: [] }));

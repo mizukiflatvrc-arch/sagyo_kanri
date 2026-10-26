@@ -5,6 +5,7 @@ import {
   createReportSummaryInput,
   HttpReportSummarizer,
   parseReportSummary,
+  getReportSummaryServiceInfo,
 } from "./summarizer";
 
 function record(date: string, workText: string): ReportSessionRecord {
@@ -56,6 +57,26 @@ describe("createReportSummaryInput", () => {
   });
 });
 
+describe("getReportSummaryServiceInfo", () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+  it("retrieves only public consent metadata with authentication and no record body", async () => {
+    vi.stubEnv("VITE_REPORT_SUMMARIZER_ENDPOINT", "/api/report-summary");
+    const info = { enabled: true, disclosure: { id: "v1", providerName: "Test provider", dataHandling: "Test policy" } };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(info)));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await getReportSummaryServiceInfo("token")).toEqual(info);
+    expect(fetchMock).toHaveBeenCalledWith("/api/report-summary", expect.objectContaining({
+      method: "GET", headers: { Authorization: "Bearer token" }, cache: "no-store",
+    }));
+    expect(fetchMock.mock.calls[0]?.[1]).not.toHaveProperty("body");
+  });
+  it.each([{}, { enabled: true }, { enabled: "yes", disclosure: {} }, { enabled: true, disclosure: { id: "", providerName: "x", dataHandling: "x" } }])("rejects malformed disclosure without exposing server details", async (info) => {
+    vi.stubEnv("VITE_REPORT_SUMMARIZER_ENDPOINT", "/api/report-summary");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(info))));
+    await expect(getReportSummaryServiceInfo("token")).rejects.toThrow("送信先と利用状況を確認できません");
+  });
+});
+
 describe("HttpReportSummarizer", () => {
   const input = createReportSummaryInput(createReportData(
     [], calculateReportPeriods("2026-09-07", 7)!, new Map(),
@@ -88,6 +109,26 @@ describe("HttpReportSummarizer", () => {
   it("HTTPエラーを拒否する", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 502 })));
     await expect(new HttpReportSummarizer({ endpoint: "/api/report-summary" }).summarize(input)).rejects.toThrow("502");
+  });
+
+  it("HTMLなどの非JSON応答では接続先設定の確認を案内する", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("<!doctype html><html></html>")));
+    await expect(new HttpReportSummarizer({ endpoint: "/api/report-summary" }).summarize(input))
+      .rejects.toThrow("接続先の設定を確認");
+  });
+
+  it("接続失敗の詳細を表示せず接続先の確認を案内する", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("private network details")));
+    await expect(new HttpReportSummarizer({ endpoint: "/api/report-summary" }).summarize(input))
+      .rejects.toThrow("要約サービスに接続できませんでした");
+  });
+
+  it("タイムアウト時は再試行を案内する", async () => {
+    vi.stubGlobal("fetch", vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
+      options.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    })));
+    await expect(new HttpReportSummarizer({ endpoint: "/api/report-summary", timeoutMilliseconds: 1 }).summarize(input))
+      .rejects.toThrow("応答が時間内に完了しませんでした");
   });
 });
 

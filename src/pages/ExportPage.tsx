@@ -19,10 +19,13 @@ import {
   type ReportPeriods,
   type ReportSessionRecord,
   type ReportSummary,
+  type ReportSummaryDisclosure,
 } from "../report/types";
 import {
   createConfiguredReportSummarizer,
   createReportSummaryInput,
+  ReportSummaryError,
+  getReportSummaryServiceInfo,
 } from "../report/summarizer";
 import { getSessionsForReport } from "../services/sessions";
 import {
@@ -58,6 +61,7 @@ interface ReportRequest {
   includeLibraryComparison: boolean;
   includeLlmSummary: boolean;
   previewPdf: boolean;
+  disclosure?: ReportSummaryDisclosure;
 }
 
 interface PreparedReport {
@@ -121,6 +125,8 @@ export function ExportPage() {
   );
   const [fallbackReport, setFallbackReport] =
     useState<PreparedReport | null>(null);
+  const [summaryError, setSummaryError] = useState("");
+  const [summaryNotice, setSummaryNotice] = useState("");
   const [pdfPreview, setPdfPreview] = useState<PdfPreview | null>(null);
   const copyFallbackRef = useRef<HTMLTextAreaElement>(null);
   const copyMessageTimer = useRef<number | null>(null);
@@ -174,8 +180,8 @@ export function ExportPage() {
     clearGeneratedOutput();
   };
 
-  const openConfirmation = (event: FormEvent) => {
-    event.preventDefault();
+  const openConfirmation = async (event?: Pick<FormEvent, "preventDefault">) => {
+    event?.preventDefault();
     setDateError("");
     setFetchError("");
     setPdfMessage("");
@@ -190,12 +196,31 @@ export function ExportPage() {
       setDateError("期間は1以上の整数で入力してください。");
       return;
     }
+    let disclosure: ReportSummaryDisclosure | undefined;
+    let useSummary = includeLlmSummary;
+    setSummaryNotice("");
+    if (useSummary) {
+      setIsLoading(true);
+      try {
+        if (!user) throw new ReportSummaryError("ログイン状態を確認してください。");
+        const info = await getReportSummaryServiceInfo(await user.getIdToken());
+        if (!info.enabled) throw new ReportSummaryError("AI要約は現在停止中です。");
+        disclosure = info.disclosure;
+      } catch (error) {
+        useSummary = false;
+        setIncludeLlmSummary(false);
+        setSummaryNotice(`${toUserMessage(error)} AI要約をOFFにしました。通常のPDFを生成できます。`);
+      } finally {
+        setIsLoading(false);
+      }
+    }
     setPendingRequest({
       periods,
       orientation,
       includeLibraryComparison,
-      includeLlmSummary,
+      includeLlmSummary: useSummary,
       previewPdf,
+      ...(disclosure ? { disclosure } : {}),
     });
   };
 
@@ -272,20 +297,22 @@ export function ExportPage() {
       let summary: ReportSummary | null = null;
       if (request.includeLlmSummary) {
         try {
-          const unauthedSummarizer = createConfiguredReportSummarizer();
-          if (!unauthedSummarizer) {
-            throw new Error("要約サービスが設定されていません。");
+          if (!request.disclosure) {
+            throw new ReportSummaryError("AI要約の送信先とデータ取扱いを確認してください。");
           }
           const accessToken = await user.getIdToken();
-          const summarizer =
-            createConfiguredReportSummarizer(accessToken) ?? unauthedSummarizer;
+          const summarizer = createConfiguredReportSummarizer(accessToken, request.disclosure.id);
+          if (!summarizer) {
+            throw new ReportSummaryError("要約サービスが設定されていません。");
+          }
           summary = await summarizer.summarize(
             createReportSummaryInput(
               report,
               request.includeLibraryComparison,
             ),
           );
-        } catch {
+        } catch (error) {
+          setSummaryError(toUserMessage(error));
           setPendingRequest(null);
           setFallbackReport(prepared);
           return;
@@ -317,15 +344,7 @@ export function ExportPage() {
   };
 
   const retryGeneration = () => {
-    const periods = calculateReportPeriods(targetDate, Number(durationDays));
-    if (!periods) return;
-    setPendingRequest({
-      periods,
-      orientation,
-      includeLibraryComparison,
-      includeLlmSummary,
-      previewPdf,
-    });
+    void openConfirmation();
   };
 
   const handleCopy = async () => {
@@ -367,7 +386,7 @@ export function ExportPage() {
       <section className="card card--padded export-controls">
         <form
           className="report-settings-form"
-          onSubmit={openConfirmation}
+          onSubmit={(event) => void openConfirmation(event)}
           noValidate
         >
           <div className="report-period-settings">
@@ -442,11 +461,12 @@ export function ExportPage() {
                 disabled={isLoading}
                 onChange={(checked) => {
                   setIncludeLlmSummary(checked);
+                  setSummaryNotice("");
                   clearPdfOutput();
                 }}
               />
               <p className="field-hint">
-                LLM要約を有効にすると、対象・比較期間の作業内容、メモ、状態データがGoogle Cloud Vertex AIへ送信されます。
+                AI要約は任意です。ONにすると、生成前に送信先とデータ取扱いを確認します。OFFの場合、要約用データを外部AIへ送信しません。医療上の診断は行いません。
               </p>
             </div>
             <ReportOptionSwitch
@@ -470,6 +490,8 @@ export function ExportPage() {
               }}
             />
           </fieldset>
+
+          {summaryNotice ? <p role="status">{summaryNotice}</p> : null}
 
           {dateError ? (
             <p
@@ -633,9 +655,19 @@ export function ExportPage() {
         open={pendingRequest !== null}
         title="PDFの生成内容を確認"
         description={
-          pendingRequest ? <ReportConfirmation request={pendingRequest} /> : null
+          pendingRequest ? <>
+            <ReportConfirmation request={pendingRequest} />
+            {summaryNotice ? <p role="status">{summaryNotice}</p> : null}
+            {pendingRequest.includeLlmSummary && pendingRequest.disclosure ? <>
+              <p>AI提供元・送信先：{pendingRequest.disclosure.providerName}</p>
+              <p>対象・比較期間の日付、図書館名、滞在時間、作業内容、自由メモ、集中度・焦り／不安・疲労・自己否定割合の状態スコア、集計値・比較値を送信します。自由記述に書いた個人情報も含まれます。</p>
+              <p>{pendingRequest.disclosure.dataHandling}</p>
+              <p>AI要約は任意です。キャンセルしてOFFにすれば、要約用データを外部AIへ送信しません。AI要約は医療上の診断や復学・就労の判断を行いません。生成内容はご自身で確認してください。</p>
+              <a href="/privacy.html" target="_blank" rel="noreferrer">プライバシーについて</a>
+            </> : null}
+          </> : null
         }
-        confirmLabel="この内容で生成"
+        confirmLabel={pendingRequest?.includeLlmSummary ? "データ送信に同意して生成" : "この内容で生成"}
         pendingLabel="生成しています…"
         isPending={isLoading}
         tone="primary"
@@ -649,9 +681,12 @@ export function ExportPage() {
         open={fallbackReport !== null}
         title="LLM要約の生成に失敗しました"
         description={
-          <p>
-            要約なしでPDFを生成します。日別の文章は各セッションの原文を時系列順に連結します。
-          </p>
+          <>
+            <p role="alert">{summaryError}</p>
+            <p>
+              要約なしでPDFを生成します。日別の文章は各セッションの原文を時系列順に連結します。
+            </p>
+          </>
         }
         closeLabel="要約なしで続ける"
         onClose={() => void continueWithoutSummary()}

@@ -1,10 +1,12 @@
 import { getApps, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
+import { getFirestore } from "firebase-admin/firestore";
 import { error as logError } from "firebase-functions/logger";
 import { onRequest } from "firebase-functions/v2/https";
 import { createReportSummaryHandler } from "./reportSummary";
 import { ServerConfigurationError } from "./reportSummaryProvider";
-import { createConfiguredReportSummaryProvider } from "./reportSummaryProviderConfiguration";
+import { configuredReportSummaryDisclosure, createConfiguredReportSummaryProvider } from "./reportSummaryProviderConfiguration";
+import { reportSummaryEnabled } from "./reportSummaryAvailability";
 
 const app = getApps()[0] ?? initializeApp();
 
@@ -27,5 +29,8 @@ export const reportSummary = onRequest({
     return getAuth(app).verifyIdToken(token);
   },
   getProvider: () => createConfiguredReportSummaryProvider(runtimeProjectId()),
+  isEnabled: () => reportSummaryEnabled(async () =>
+    (await getFirestore(app).doc("config/reportSummary").get()).data()),
+  getDisclosure: () => configuredReportSummaryDisclosure(runtimeProjectId()),
   logError,
 }));
