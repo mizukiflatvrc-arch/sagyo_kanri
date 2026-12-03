@@ -297,6 +297,7 @@ function dailyTable(
   report: ReportData,
   summary: ReportSummary | null,
   compact: boolean,
+  includeWorkRecords = true,
 ): PdfNode {
   const summaryByDate = new Map(
     (summary?.daily ?? []).map((day) => [day.date, day]),
@@ -334,46 +335,47 @@ function dailyTable(
     layout: innerLayout,
   }]];
   report.targetDays.forEach((day) => {
-    const text = dailyText(day, summaryByDate);
+    const body: PdfNode[][] = [[
+      {
+        text: formatReportDate(day.date),
+        bold: true,
+        alignment: "center",
+        rowSpan: includeWorkRecords ? 2 : 1,
+      },
+      day.libraryNames.length > 0 ? day.libraryNames.join(" / ") : "-",
+      day.stayMinutes === null ? "-" : formatReportDuration(day.stayMinutes),
+      formatReportScore(day.concentrationScore),
+      formatReportScore(day.anxietyScore),
+      formatReportScore(day.fatigueScore),
+      formatReportScore(day.selfCriticismScore),
+    ]];
+    if (includeWorkRecords) {
+      const text = dailyText(day, summaryByDate);
+      body.push([
+        "",
+        {
+          colSpan: 6,
+          stack: [
+            { text: [{ text: "やったこと：", bold: true }, text.work] },
+            {
+              text: [{ text: "メモ：", bold: true }, text.note],
+              margin: [0, 3, 0, 0],
+            },
+          ],
+          fillColor: COLORS.soft,
+        },
+        "",
+        "",
+        "",
+        "",
+        "",
+      ]);
+    }
     rows.push([
       {
         table: {
           widths,
-          body: [
-            [
-              {
-                text: formatReportDate(day.date),
-                bold: true,
-                alignment: "center",
-                rowSpan: 2,
-              },
-              day.libraryNames.length > 0 ? day.libraryNames.join(" / ") : "-",
-              day.stayMinutes === null ? "-" : formatReportDuration(day.stayMinutes),
-              formatReportScore(day.concentrationScore),
-              formatReportScore(day.anxietyScore),
-              formatReportScore(day.fatigueScore),
-              formatReportScore(day.selfCriticismScore),
-            ],
-            [
-              "",
-              {
-                colSpan: 6,
-                stack: [
-                  { text: [{ text: "やったこと：", bold: true }, text.work] },
-                  {
-                    text: [{ text: "メモ：", bold: true }, text.note],
-                    margin: [0, 3, 0, 0],
-                  },
-                ],
-                fillColor: COLORS.soft,
-              },
-              "",
-              "",
-              "",
-              "",
-              "",
-            ],
-          ],
+          body,
           dontBreakRows: true,
         },
         layout: innerLayout,
@@ -438,7 +440,7 @@ export function buildReportDocumentDefinition(
     content.push(...libraryTable(report, compact));
   }
   content.push(sectionTitle("日別詳細"));
-  content.push(dailyTable(report, options.summary, compact));
+  content.push(dailyTable(report, options.summary, compact, options.includeWorkRecords));
 
   return {
     info: {

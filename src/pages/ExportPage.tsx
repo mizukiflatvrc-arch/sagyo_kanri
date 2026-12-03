@@ -7,7 +7,6 @@ import {
 } from "react";
 import { Copy, Download, FileDown, RotateCw, X } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { NoticeDialog } from "../components/NoticeDialog";
 import { PageHeader } from "../components/PageHeader";
 import { LoadingState } from "../components/States";
 import { useAuth } from "../contexts/AuthContext";
@@ -20,10 +19,6 @@ import {
   type ReportSessionRecord,
   type ReportSummary,
 } from "../report/types";
-import {
-  createConfiguredReportSummarizer,
-  createReportSummaryInput,
-} from "../report/summarizer";
 import { getSessionsForReport } from "../services/sessions";
 import {
   createJstDateRange,
@@ -56,7 +51,7 @@ interface ReportRequest {
   periods: ReportPeriods;
   orientation: ReportOrientation;
   includeLibraryComparison: boolean;
-  includeLlmSummary: boolean;
+  includeWorkRecords: boolean;
   previewPdf: boolean;
 }
 
@@ -107,7 +102,7 @@ export function ExportPage() {
     useState<ReportOrientation>("landscape");
   const [includeLibraryComparison, setIncludeLibraryComparison] =
     useState(false);
-  const [includeLlmSummary, setIncludeLlmSummary] = useState(false);
+  const [includeWorkRecords, setIncludeWorkRecords] = useState(true);
   const [previewPdf, setPreviewPdf] = useState(false);
   const [dateError, setDateError] = useState("");
   const [fetchError, setFetchError] = useState("");
@@ -119,8 +114,6 @@ export function ExportPage() {
   const [pendingRequest, setPendingRequest] = useState<ReportRequest | null>(
     null,
   );
-  const [fallbackReport, setFallbackReport] =
-    useState<PreparedReport | null>(null);
   const [pdfPreview, setPdfPreview] = useState<PdfPreview | null>(null);
   const copyFallbackRef = useRef<HTMLTextAreaElement>(null);
   const copyMessageTimer = useRef<number | null>(null);
@@ -194,7 +187,7 @@ export function ExportPage() {
       periods,
       orientation,
       includeLibraryComparison,
-      includeLlmSummary,
+      includeWorkRecords,
       previewPdf,
     });
   };
@@ -209,6 +202,7 @@ export function ExportPage() {
       orientation: prepared.request.orientation,
       includeLibraryComparison:
         prepared.request.includeLibraryComparison,
+      includeWorkRecords: prepared.request.includeWorkRecords,
       generatedAt: prepared.generatedAt,
       summary,
     });
@@ -269,47 +263,10 @@ export function ExportPage() {
       });
       const prepared = { report, request, generatedAt };
 
-      let summary: ReportSummary | null = null;
-      if (request.includeLlmSummary) {
-        try {
-          const unauthedSummarizer = createConfiguredReportSummarizer();
-          if (!unauthedSummarizer) {
-            throw new Error("要約サービスが設定されていません。");
-          }
-          const accessToken = await user.getIdToken();
-          const summarizer =
-            createConfiguredReportSummarizer(accessToken) ?? unauthedSummarizer;
-          summary = await summarizer.summarize(
-            createReportSummaryInput(
-              report,
-              request.includeLibraryComparison,
-            ),
-          );
-        } catch {
-          setPendingRequest(null);
-          setFallbackReport(prepared);
-          return;
-        }
-      }
-
-      await outputPdf(prepared, summary);
-      setPendingRequest(null);
-    } catch (error) {
-      setPendingRequest(null);
-      setFetchError(toUserMessage(error));
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const continueWithoutSummary = async () => {
-    const prepared = fallbackReport;
-    setFallbackReport(null);
-    if (!prepared) return;
-    setIsLoading(true);
-    try {
       await outputPdf(prepared, null);
+      setPendingRequest(null);
     } catch (error) {
+      setPendingRequest(null);
       setFetchError(toUserMessage(error));
     } finally {
       setIsLoading(false);
@@ -323,7 +280,7 @@ export function ExportPage() {
       periods,
       orientation,
       includeLibraryComparison,
-      includeLlmSummary,
+      includeWorkRecords,
       previewPdf,
     });
   };
@@ -434,21 +391,16 @@ export function ExportPage() {
 
           <fieldset className="report-options">
             <legend>PDFに含める内容</legend>
-            <div className="report-option-with-hint">
-              <ReportOptionSwitch
-                id="report-llm-summary"
-                label="LLM要約"
-                checked={includeLlmSummary}
-                disabled={isLoading}
-                onChange={(checked) => {
-                  setIncludeLlmSummary(checked);
-                  clearPdfOutput();
-                }}
-              />
-              <p className="field-hint">
-                LLM要約を有効にすると、対象・比較期間の作業内容、メモ、状態データがGoogle Cloud Vertex AIへ送信されます。
-              </p>
-            </div>
+            <ReportOptionSwitch
+              id="report-work-records"
+              label="作業記録"
+              checked={includeWorkRecords}
+              disabled={isLoading}
+              onChange={(checked) => {
+                setIncludeWorkRecords(checked);
+                clearPdfOutput();
+              }}
+            />
             <ReportOptionSwitch
               id="report-library-comparison"
               label="図書館ごとの比較を含める"
@@ -644,18 +596,6 @@ export function ExportPage() {
           if (!isLoading) setPendingRequest(null);
         }}
       />
-
-      <NoticeDialog
-        open={fallbackReport !== null}
-        title="LLM要約の生成に失敗しました"
-        description={
-          <p>
-            要約なしでPDFを生成します。日別の文章は各セッションの原文を時系列順に連結します。
-          </p>
-        }
-        closeLabel="要約なしで続ける"
-        onClose={() => void continueWithoutSummary()}
-      />
     </div>
   );
 }
@@ -715,8 +655,8 @@ function ReportConfirmation({ request }: { request: ReportRequest }) {
         <dd>{onOff(request.includeLibraryComparison)}</dd>
       </div>
       <div>
-        <dt>LLM要約</dt>
-        <dd>{onOff(request.includeLlmSummary)}</dd>
+        <dt>作業記録</dt>
+        <dd>{onOff(request.includeWorkRecords)}</dd>
       </div>
       <div>
         <dt>プレビュー</dt>

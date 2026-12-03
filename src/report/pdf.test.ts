@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { calculateReportPeriods, createReportData } from "../utils/report";
-import type { ReportSessionRecord, ReportSummary } from "./types";
+import type { ReportPdfOptions, ReportSessionRecord, ReportSummary } from "./types";
 import {
   buildReportDocumentDefinition,
   reportPdfFilename,
@@ -80,6 +80,44 @@ describe("buildReportDocumentDefinition", () => {
     expect(content).toContain("PDF実装を進めた。");
     expect(content).toContain("日別詳細");
   });
+
+  it.each(["landscape", "portrait"] as const)(
+    "A4 %s の作業記録OFFでは日別の文章行だけを省く",
+    (orientation) => {
+      const data = report();
+      const options = {
+        orientation,
+        includeLibraryComparison: true,
+        generatedAt: new Date("2026-09-07T13:36:00.000Z"),
+        summary: null,
+      };
+      const content = (pdfOptions: ReportPdfOptions) =>
+        buildReportDocumentDefinition(data, pdfOptions).content as
+          Array<{ table: { body: [{ table: { body: unknown[][] } }][] } }>;
+
+      const withRecords = content({ ...options, includeWorkRecords: true });
+      expect(JSON.stringify(withRecords)).toBe(JSON.stringify(content(options)));
+      expect(JSON.stringify(withRecords)).toContain(session.actualTaskText);
+      expect(JSON.stringify(withRecords)).toContain(session.note);
+
+      const withoutRecords = content({ ...options, includeWorkRecords: false });
+      expect(JSON.stringify(withoutRecords)).not.toMatch(/やったこと：|メモ：/);
+      expect(JSON.stringify(withoutRecords)).not.toContain(session.actualTaskText);
+      expect(JSON.stringify(withoutRecords)).not.toContain(session.note);
+      expect(JSON.stringify(withoutRecords.slice(0, -1)))
+        .toBe(JSON.stringify(withRecords.slice(0, -1)));
+
+      const dailyRows = withRecords.at(-1)!.table.body;
+      const compactRows = withoutRecords.at(-1)!.table.body;
+      expect(compactRows).toHaveLength(dailyRows.length);
+      dailyRows.slice(1).forEach(([day], index) => {
+        const [date, ...metrics] = day.table.body[0]!;
+        expect(compactRows[index + 1]![0].table.body).toEqual([
+          [{ ...(date as object), rowSpan: 1 }, ...metrics],
+        ]);
+      });
+    },
+  );
 });
 
 it("対象期間入りのファイル名を作る", () => {

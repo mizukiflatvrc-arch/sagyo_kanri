@@ -125,6 +125,7 @@ export interface ReportSummary {
 export interface ReportPdfOptions {
   orientation: ReportOrientation;
   includeLibraryComparison: boolean;
+  includeWorkRecords?: boolean;
   generatedAt: Date;
   summary: ReportSummary | null;
 }

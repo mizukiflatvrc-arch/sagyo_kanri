@@ -69,15 +69,9 @@ async function click(container: HTMLElement, text: string) {
   });
 }
 
-async function generateWithoutLlm(container: HTMLElement) {
+async function generatePdf(container: HTMLElement) {
   await click(container, "PDF生成へ");
   await click(container, "この内容で生成");
-}
-
-function enableLlm(container: HTMLElement) {
-  const llm = container.querySelector<HTMLInputElement>("#report-llm-summary");
-  if (!llm) throw new Error("LLM switch not found");
-  act(() => llm.click());
 }
 
 describe("ExportPage", () => {
@@ -131,9 +125,9 @@ describe("ExportPage", () => {
       .toBe("7");
     expect(container.querySelector<HTMLSelectElement>("#report-orientation")?.value)
       .toBe("landscape");
-    expect(container.querySelector<HTMLInputElement>("#report-llm-summary")?.checked)
-      .toBe(false);
-    expect(container.textContent).toContain("作業内容、メモ、状態データがGoogle Cloud Vertex AIへ送信されます");
+    expect(container.querySelector<HTMLInputElement>("#report-work-records")?.checked)
+      .toBe(true);
+    expect(container.textContent).not.toMatch(/LLM|Vertex AI/);
     expect(container.querySelector<HTMLInputElement>("#report-library-comparison")?.checked)
       .toBe(false);
     expect(container.querySelector<HTMLInputElement>("#report-pdf-preview")?.checked)
@@ -149,11 +143,18 @@ describe("ExportPage", () => {
     expect(dialog?.textContent).toContain("A4横");
   });
 
-  it("LLM OFFでは一度も要約を呼ばず、直接PDFを生成してMarkdownも維持する", async () => {
+  it.each([true, false])("作業記録 %s で要約APIを呼ばずにPDFを生成する", async (includeWorkRecords) => {
     vi.stubEnv("VITE_REPORT_SUMMARIZER_ENDPOINT", "/api/report-summary");
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    await generateWithoutLlm(container);
+    if (!includeWorkRecords) {
+      act(() => container.querySelector<HTMLInputElement>("#report-work-records")!.click());
+    }
+    await click(container, "PDF生成へ");
+    const confirmation = container.querySelector(".report-confirmation-list");
+    expect(confirmation?.textContent).toContain(`作業記録${includeWorkRecords ? "ON" : "OFF"}`);
+    expect(confirmation?.textContent).not.toMatch(/LLM|Vertex AI/);
+    await click(container, "この内容で生成");
 
     expect(mocks.getSessionsForReport).toHaveBeenCalledOnce();
     const [, start, endExclusive] = mocks.getSessionsForReport.mock.calls[0]!;
@@ -165,6 +166,7 @@ describe("ExportPage", () => {
     expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({
       orientation: "landscape",
       includeLibraryComparison: false,
+      includeWorkRecords,
       summary: null,
     });
     expect(mocks.downloadPdfBlob).toHaveBeenCalledOnce();
@@ -174,61 +176,13 @@ describe("ExportPage", () => {
 
   it("0件でも期間内の全日をMarkdownへ残しPDFを生成する", async () => {
     mocks.getSessionsForReport.mockResolvedValueOnce([]);
-    await generateWithoutLlm(container);
+    await generatePdf(container);
 
     expect(container.textContent).toContain("対象件数: 0件");
     expect(container.textContent).toContain("対象期間に記録はありません");
     expect(container.querySelector(".export-data-table--preview")).not.toBeNull();
     expect(container.textContent).toContain("---");
     expect(mocks.createReportPdfBlob).toHaveBeenCalledOnce();
-  });
-
-  it("LLM未設定時はダイアログ通知後、要約なしで生成を続ける", async () => {
-    enableLlm(container);
-    await click(container, "PDF生成へ");
-    await click(container, "この内容で生成");
-
-    expect(container.textContent).toContain("LLM要約の生成に失敗しました");
-    expect(mocks.createReportPdfBlob).not.toHaveBeenCalled();
-
-    await click(container, "要約なしで続ける");
-
-    expect(mocks.createReportPdfBlob).toHaveBeenCalledOnce();
-    expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({
-      summary: null,
-    });
-    expect(mocks.downloadPdfBlob).toHaveBeenCalledOnce();
-  });
-
-  it("認証付きHTTP要約の結果を既存PDFへ渡す", async () => {
-    vi.stubEnv("VITE_REPORT_SUMMARIZER_ENDPOINT", "/api/report-summary");
-    const summary = {
-      daily: [{ date: "2026-09-06", workSummary: "実装を進めた。", noteSummary: "安定していた。" }],
-      workSummary: "レポート実装", noteSummary: "状態の記録", overview: "期間の振り返り",
-    };
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(summary)));
-    vi.stubGlobal("fetch", fetchMock);
-    enableLlm(container);
-    await click(container, "PDF生成へ");
-    await click(container, "この内容で生成");
-    expect(mocks.getIdToken).toHaveBeenCalledOnce();
-    expect(fetchMock).toHaveBeenCalledWith("/api/report-summary", expect.objectContaining({
-      headers: { "Content-Type": "application/json", Authorization: "Bearer token" },
-    }));
-    expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({ summary });
-    expect(mocks.downloadPdfBlob).toHaveBeenCalledOnce();
-  });
-
-  it("要約API失敗後も要約なしでPDF生成を続行できる", async () => {
-    vi.stubEnv("VITE_REPORT_SUMMARIZER_ENDPOINT", "/api/report-summary");
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 502 })));
-    enableLlm(container);
-    await click(container, "PDF生成へ");
-    await click(container, "この内容で生成");
-    expect(container.textContent).toContain("LLM要約の生成に失敗しました");
-    expect(mocks.createReportPdfBlob).not.toHaveBeenCalled();
-    await click(container, "要約なしで続ける");
-    expect(mocks.createReportPdfBlob.mock.calls[0]?.[1]).toMatchObject({ summary: null });
   });
 
   it("プレビューONでは完成PDFを埋め込み、保存操作まで自動ダウンロードしない", async () => {
@@ -246,17 +200,19 @@ describe("ExportPage", () => {
     expect(mocks.downloadPdfBlob).toHaveBeenCalledOnce();
   });
 
-  it("生成後も既存Markdownをコピーできる", async () => {
+  it("作業記録OFFでも既存のMarkdownをコピーできる", async () => {
+    act(() => container.querySelector<HTMLInputElement>("#report-work-records")!.click());
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
     });
-    await generateWithoutLlm(container);
+    await generatePdf(container);
     await click(container, "Markdownをコピー");
 
     expect(writeText).toHaveBeenCalledOnce();
     expect(writeText.mock.calls[0]?.[0]).toContain("| 作業日 | 入室時刻 |");
+    expect(writeText.mock.calls[0]?.[0]).toContain("| 09/06 | 10:15 | 12:30 | 02:15 | 7 | 4 | 6 | 3 |");
     expect(container.textContent).toContain("Markdownをコピーしました");
   });
 });
